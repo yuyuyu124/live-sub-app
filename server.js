@@ -579,6 +579,9 @@ async function checkRooms(platform, onProgress) {
     const all = store.getAllSubsGroupedByRoom();
     const rooms = all.filter(function (r) { return r.platform === platform; });
     if (rooms.length === 0) return;
+    // 推送去重: 同一轮检测内, 同一个推送 key + 同一个房间只推一次。
+    // 多个账号若共用了同一个 Server酱 key / 邮箱, 主播开播时会被推多条, 这里按 key+房间去重。
+    const pushedKeys = new Set();
 
     const stagger = platform === 'bilibili' ? BILI_STAGGER_MS : (platform === 'kuaishou' ? KUAISHOU_STAGGER_MS : STAGGER_MS);
     const firstCheck = platform === 'bilibili' ? biliFirstCheck : (platform === 'kuaishou' ? kuaishouFirstCheck : liveFirstCheck);
@@ -650,32 +653,40 @@ async function checkRooms(platform, onProgress) {
         });
 
         if (shouldAlert) {
-          // SSE 推给该用户
+          // SSE 推给该用户(站内通知, 按 userId 分发, 每个账号各收各的)
           broadcastToUser(userId, 'live-started', {
             id: sub.id, platform: sub.platform, roomId: sub.roomId,
             uname: info.uname || sub.uname || '', title: info.title || '',
             cover: info.cover || sub.cover || '', avatar: info.avatar || sub.avatar || ''
           });
-          // 服务器主动推送(用该用户的 pushKey)
+          // 服务器主动推送(用该用户的 pushKey), 按 key+房间去重, 防止多个账号共用同一 key 重复推送
           const cfg = getEffectivePushConfig(userId);
           if (cfg.pushType && cfg.pushKey) {
-            const title = '开播提醒: ' + (info.uname || sub.uname || sub.roomId);
-            const desp = (sub.platform || '') + ' 主播 ' + (info.uname || sub.uname || sub.roomId) +
-              ' 开播了\n标题: ' + (info.title || '无') + '\n房间号: ' + sub.roomId;
-            push.pushAlert(cfg.pushType, cfg.pushKey, title, desp);
+            const dedupKey = cfg.pushType + ':' + cfg.pushKey + ':' + room.platform + ':' + room.roomId;
+            if (!pushedKeys.has(dedupKey)) {
+              pushedKeys.add(dedupKey);
+              const title = '开播提醒: ' + (info.uname || sub.uname || sub.roomId);
+              const desp = (sub.platform || '') + ' 主播 ' + (info.uname || sub.uname || sub.roomId) +
+                ' 开播了\n标题: ' + (info.title || '无') + '\n房间号: ' + sub.roomId;
+              push.pushAlert(cfg.pushType, cfg.pushKey, title, desp);
+            }
           }
         }
         if (changed && liveStatus === 0) {
           broadcastToUser(userId, 'live-ended', { id: sub.id });
-          // 下播时主动推送(仅当该用户开了 endedAlert 且配置了推送)
+          // 下播时主动推送(仅当该用户开了 endedAlert 且配置了推送), 同样按 key+房间去重
           const prefs = store.getPreferences(userId);
           if (prefs.endedAlert) {
             const cfg = getEffectivePushConfig(userId);
             if (cfg.pushType && cfg.pushKey) {
-              const title = '下播提醒: ' + (info.uname || sub.uname || sub.roomId);
-              const desp = (sub.platform || '') + ' 主播 ' + (info.uname || sub.uname || sub.roomId) +
-                ' 下播了\n本次直播标题: ' + (sub.title || info.title || '无') + '\n房间号: ' + sub.roomId;
-              push.pushAlert(cfg.pushType, cfg.pushKey, title, desp);
+              const dedupKey = cfg.pushType + ':' + cfg.pushKey + ':' + room.platform + ':' + room.roomId;
+              if (!pushedKeys.has(dedupKey)) {
+                pushedKeys.add(dedupKey);
+                const title = '下播提醒: ' + (info.uname || sub.uname || sub.roomId);
+                const desp = (sub.platform || '') + ' 主播 ' + (info.uname || sub.uname || sub.roomId) +
+                  ' 下播了\n本次直播标题: ' + (sub.title || info.title || '无') + '\n房间号: ' + sub.roomId;
+                push.pushAlert(cfg.pushType, cfg.pushKey, title, desp);
+              }
             }
           }
         }
