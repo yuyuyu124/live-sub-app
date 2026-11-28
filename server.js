@@ -60,7 +60,9 @@ let sseClients = [];   // [{ res, userId }]
 // ============================================================
 function getEffectivePushConfig(userId) {
   const auth = cards.getUserAuth(userId);
-  if (auth && auth.cardCode) {
+  // 只有未过期的卡密才用卡密上的推送配置;过期卡密(如已过期的试用卡密)回退到 store,
+  // 避免过期卡密上残留的旧推送渠道(如 Server酱)被错误地继续使用。
+  if (auth && auth.active && auth.cardCode) {
     const cardCfg = cards.getCardPushConfig(auth.cardCode);
     if (cardCfg.pushType) return cardCfg;
   }
@@ -1071,6 +1073,8 @@ function handleApi(req, res, pathname) {
         if (result.card && !result.card.pushType && oldUser && oldUser.pushType) {
           cards.setCardPushConfig(code, { pushType: oldUser.pushType, pushKey: oldUser.pushKey || '' });
         }
+        // 5. 迁移完成后清空旧账号的订阅与推送配置,防止旧账号残留继续推送(换设备后收到旧渠道推送的根因)
+        store.clearUserData(result.oldUserId);
       }
 
       // 激活正式卡密时:把试用卡密的推送配置自动转移过来
