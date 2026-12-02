@@ -1100,7 +1100,7 @@ function connectSSE(){
 }
 
 /* ---- 公告横幅 ---- */
-function showAnnouncement(){var key="announcement_20261106";if(localStorage.getItem(key))return;var bar=document.getElementById("announcementBar");if(!bar)return;var ds="2026-11-06";var txt=document.getElementById("announcementText");if(txt)txt.textContent="["+ds+"] 新增了快手订阅功能，修复了服务器bug";bar.style.display="flex";document.getElementById("announcementClose").onclick=function(){bar.style.display="none";localStorage.setItem(key,"1");};}
+function showAnnouncement(){var key="announcement_20261202";if(localStorage.getItem(key))return;var bar=document.getElementById("announcementBar");if(!bar)return;var ds="2026-12-02";var txt=document.getElementById("announcementText");if(txt)txt.textContent="["+ds+"] 最近抖音风控增强，通知可能会有延迟，最近没空修，12-7号后会看看能不能修复。";bar.style.display="flex";document.getElementById("announcementClose").onclick=function(){bar.style.display="none";localStorage.setItem(key,"1");};}
 
 /* ---- 卡密授权 ---- */
 var currentAuth = null;
