@@ -30,6 +30,13 @@ const BILI_STAGGER_MS = 150;
 // 快手单独轮询: 页面服务端渲染(约0.3-0.5秒/房间), 60秒一轮
 const KUAISHOU_POLL_INTERVAL = parseInt(process.env.KUAISHOU_POLL_MS || '60000', 10);
 const KUAISHOU_STAGGER_MS = 500;
+// 抖音大面积验证码时自动休息，避免连续请求加重风控；B站/快手不受影响
+const DOUYIN_RISK_PAUSE_MS = parseInt(process.env.DOUYIN_RISK_PAUSE_MS || '600000', 10);
+// 运维告警邮箱：DOUYIN_ALERT_EMAIL=发件QQ邮箱, DOUYIN_ALERT_SMTP_CODE=SMTP授权码, DOUYIN_ALERT_TO=收件邮箱(可选)
+const DOUYIN_ALERT_EMAIL = process.env.DOUYIN_ALERT_EMAIL || '';
+const DOUYIN_ALERT_SMTP_CODE = process.env.DOUYIN_ALERT_SMTP_CODE || '';
+const DOUYIN_ALERT_TO = process.env.DOUYIN_ALERT_TO || process.env.DOUYIN_ALERT_EMAIL || '';
+const DOUYIN_ALERT_COOLDOWN_MS = parseInt(process.env.DOUYIN_ALERT_COOLDOWN_MS || '1800000', 10);
 
 // 管理员 Token（用于管理后台）
 // 固定默认密码,避免重启后随机变化导致无法登录
@@ -474,6 +481,46 @@ function findRoomInObject(obj) {
 }
 
 // ============================================================
+// 抖音风控统计与自动暂停（只统计网页检测，不把普通 API 失败算作风控）
+// ============================================================
+let douyinRiskStats = null;
+let douyinPauseUntil = 0;
+let lastDouyinRiskAlertAt = 0;
+
+function recordDouyinRisk(isRisk) {
+  if (!douyinRiskStats) return;
+  douyinRiskStats.total++;
+  if (isRisk) douyinRiskStats.risk++;
+}
+
+function douyinPausedRemainingMs() {
+  return Math.max(0, douyinPauseUntil - Date.now());
+}
+
+function sendDouyinRiskAlert(stats, pauseMs) {
+  const now = Date.now();
+  if (now - lastDouyinRiskAlertAt < DOUYIN_ALERT_COOLDOWN_MS) return;
+  lastDouyinRiskAlertAt = now;
+
+  const minutes = Math.max(1, Math.round(pauseMs / 60000));
+  const title = '⚠️ 抖音检测遇到大面积验证码，已暂停' + minutes + '分钟';
+  const desp = '时间: ' + new Date().toLocaleString('zh-CN', { hour12: false }) +
+    '\n本轮网页检测: ' + stats.total + ' 个房间' +
+    '\n验证码/异常页: ' + stats.risk + ' 个（' + Math.round(stats.risk / stats.total * 100) + '%）' +
+    '\n已自动暂停抖音检测 ' + minutes + ' 分钟，暂停期间不再请求抖音。' +
+    '\nB站、快手和微博检测不受影响。' +
+    '\n到期后会自动试探恢复；如果仍被风控，会再次暂停。';
+
+  if (!DOUYIN_ALERT_EMAIL || !DOUYIN_ALERT_SMTP_CODE) {
+    console.log('[抖音告警] 未配置 DOUYIN_ALERT_EMAIL / DOUYIN_ALERT_SMTP_CODE，跳过邮件提醒');
+    return;
+  }
+
+  const key = DOUYIN_ALERT_EMAIL + '#' + DOUYIN_ALERT_SMTP_CODE;
+  push.pushAlert('qqemail', key, title, desp, DOUYIN_ALERT_TO);
+}
+
+// ============================================================
 // 检查单个 room 的状态(返回 { status, title, uname, avatar, cover })
 // ============================================================
 async function checkOneRoom(platform, roomId) {
@@ -516,6 +563,7 @@ async function checkOneRoom(platform, roomId) {
             || pageResp.body.indexOf('人机验证') >= 0
           ));
         console.log('[抖音检测] 网页回退 roomId=' + roomId + ' body=' + bodyLen + ' risk=' + isRiskPage);
+        recordDouyinRisk(isRiskPage);
         if (pageResp.body && bodyLen > 1000 && !isRiskPage) {
           room = parseDouyinRoom(pageResp.body);
           console.log('[抖音检测] 解析结果=' + (room ? JSON.stringify({status: room.status, hasTitle: !!room.title}) : 'null'));
@@ -573,10 +621,18 @@ const checkProgress = { running: false, total: 0, done: 0 };
 // 下播确认计数(房间维度): 直播中突然检出"下播"时, 连续2轮都为0才确认真下播。
 // 防止抖音风控页/残缺页被误解析成 status:0, 导致状态来回翻转、开播通知重复推送。
 const offlineConfirm = {};
+// 抖音启动首轮已成功检测的房间；因风控提前结束时，未检测房间仍保留首轮保护
+const douyinReadyRooms = new Set();
 
 async function checkRooms(platform, onProgress) {
   if (checkingFlags[platform]) return;
+  if (platform === 'douyin' && douyinPausedRemainingMs() > 0) {
+    console.log('[抖音检测] 风控暂停中，剩余 ' + Math.ceil(douyinPausedRemainingMs() / 1000) + ' 秒，本轮跳过');
+    return { skipped: true, pausedMs: douyinPausedRemainingMs() };
+  }
   checkingFlags[platform] = true;
+  if (platform === 'douyin') douyinRiskStats = { total: 0, risk: 0 };
+  let stoppedByRisk = false;
   try {
     const all = store.getAllSubsGroupedByRoom();
     const rooms = all.filter(function (r) { return r.platform === platform; });
@@ -593,6 +649,20 @@ async function checkRooms(platform, onProgress) {
       const room = rooms[i];
       const info = await checkOneRoom(room.platform, room.roomId);
       if (onProgress) onProgress();
+
+      // 至少检测10个房间后再判断，避免前几个房间偶然验证码导致误暂停。
+      // 超过一半是验证码/异常页：提前结束本轮，不再继续请求剩余房间。
+      if (platform === 'douyin' && douyinRiskStats &&
+          douyinRiskStats.total >= 10 &&
+          douyinRiskStats.risk * 2 > douyinRiskStats.total) {
+        stoppedByRisk = true;
+        douyinPauseUntil = Date.now() + DOUYIN_RISK_PAUSE_MS;
+        console.log('[抖音检测] 本轮验证码比例过高: ' + douyinRiskStats.risk + '/' + douyinRiskStats.total +
+          '，提前停止并暂停 ' + Math.round(DOUYIN_RISK_PAUSE_MS / 60000) + ' 分钟');
+        sendDouyinRiskAlert(douyinRiskStats, DOUYIN_RISK_PAUSE_MS);
+        break;
+      }
+
       if (!info) {
         if (i < rooms.length - 1) await new Promise(function (r) { setTimeout(r, stagger); });
         continue;
@@ -602,6 +672,10 @@ async function checkRooms(platform, onProgress) {
       // 第1轮检出0先维持"开播"状态(不翻转/不清通知标记/不推下播),
       // 避免抖音风控页或残缺页被误解析成 status:0 后又恢复, 造成开播通知重复推送。
       const roomKey = room.platform + ':' + room.roomId;
+      // 只有成功拿到状态的房间才算完成首轮；风控失败的房间下次仍按首轮处理
+      const isFirstCheckRoom = !douyinReadyRooms.has(roomKey);
+      const roomFirstCheck = firstCheck && (platform !== 'douyin' || isFirstCheckRoom);
+      if (platform === 'douyin' && firstCheck) douyinReadyRooms.add(roomKey);
       let liveStatus = info.liveStatus;
       if (info.liveStatus === 1) {
         offlineConfirm[roomKey] = 0;
@@ -621,7 +695,7 @@ async function checkRooms(platform, onProgress) {
         const sub = owner.sub;
         const prevStatus = sub.liveStatus || 0;
         const changed = prevStatus !== liveStatus;
-        if (changed || firstCheck) anyChanged = true;
+        if (changed || roomFirstCheck) anyChanged = true;
 
         // 单次直播期间只推一次:用 liveNotified 标记位
         // - prevStatus=0 + liveStatus=1 且未通知过 → 触发提醒,并置 liveNotified=true
@@ -629,7 +703,7 @@ async function checkRooms(platform, onProgress) {
         //   避免下一次轮询仍把它当"未通知过"误推
         // - 下播 1→0 → 清 liveNotified=false,下次开播才能再推
         // - 持续 1→1 且已通知 → 跳过
-        const startLiveAndAlreadyNotified = firstCheck && liveStatus === 1;
+        const startLiveAndAlreadyNotified = roomFirstCheck && liveStatus === 1;
         const shouldAlert = changed
           && liveStatus === 1
           && prevStatus === 0
@@ -702,13 +776,22 @@ async function checkRooms(platform, onProgress) {
       if (i < rooms.length - 1) await new Promise(function (r) { setTimeout(r, stagger); });
     }
 
-    if (platform === 'bilibili') biliFirstCheck = false;
-    else if (platform === 'kuaishou') kuaishouFirstCheck = false;
-    else liveFirstCheck = false;
+    // 因大面积风控提前结束时保留 liveFirstCheck=true，
+    // 避免未检测的新房在恢复后首轮被误判为“新开播”而重复推送。
+    if (!stoppedByRisk) {
+      if (platform === 'bilibili') biliFirstCheck = false;
+      else if (platform === 'kuaishou') kuaishouFirstCheck = false;
+      else {
+        liveFirstCheck = false;
+        douyinReadyRooms.clear();
+      }
+    }
     // 只在状态真有变化时才通知前端刷新, 避免B站高频轮询导致页面频繁重绘
     if (anyChanged) broadcastAll('live-subs-updated', {});
+    return { stoppedByRisk: stoppedByRisk, checked: douyinRiskStats ? douyinRiskStats.total : 0 };
   } finally {
     checkingFlags[platform] = false;
+    if (platform === 'douyin') douyinRiskStats = null;
   }
 }
 
@@ -1277,8 +1360,10 @@ function handleApi(req, res, pathname) {
         return sendJson(res, 200, { success: false, error: '订阅数量已达上限(' + userAuth.maxLiveSubs + '个),请升级卡密或删除已有订阅。购买/升级卡密可闲鱼搜索观铃VV或搜索小红书号guanlingV' });
       }
       const sub = { id: Date.now().toString() + Math.floor(Math.random() * 1000), platform: parsed.platform, roomId: parsed.roomId, uname: '', avatar: '', cover: '', liveStatus: 0, title: '', remark: '' };
-      // 检查一次状态
-      const info = await checkOneRoom(sub.platform, sub.roomId);
+      // 检查一次状态；抖音风控暂停期间新增订阅也不请求，等下一轮自动检测
+      const info = (sub.platform === 'douyin' && douyinPausedRemainingMs() > 0)
+        ? null
+        : await checkOneRoom(sub.platform, sub.roomId);
       if (info) {
         sub.liveStatus = info.liveStatus; sub.title = info.title || '';
         sub.uname = info.uname || ''; sub.avatar = info.avatar || ''; sub.cover = info.cover || '';
