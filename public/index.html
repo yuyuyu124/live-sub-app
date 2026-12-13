@@ -669,6 +669,7 @@ document.getElementById('soundSwitch').addEventListener('change', function(){
 /* ---- 提示音（Web Audio 现算 880→1320Hz）---- */
 var audioCtx = null;
 var audioUnlocked = false;
+var audioBlockedHinted = false;
 function ensureAudioContext(){
   if(audioCtx) return audioCtx;
   var AC = window.AudioContext || window.webkitAudioContext;
@@ -680,29 +681,44 @@ function unlockAudioByGesture(){
   if(audioUnlocked) return;
   try{
     var ctx = ensureAudioContext();
-    if(ctx && ctx.state === 'suspended') ctx.resume();
-    audioUnlocked = true;
+    if(ctx && ctx.state === 'suspended'){
+      var p = ctx.resume();
+      if(p && p.then) p.then(function(){ audioUnlocked = true; }).catch(function(){});
+    }else{
+      audioUnlocked = true;
+    }
   }catch(e){}
 }
-['pointerdown', 'keydown', 'touchstart'].forEach(function(type){
+['pointerdown', 'keydown', 'touchstart', 'click'].forEach(function(type){
   document.addEventListener(type, unlockAudioByGesture, { once: true });
 });
 function playAlertSound(){
   if(!soundOn) return;
   try{
     var ctx = ensureAudioContext();
-    if(!ctx) return;
-    if(ctx.state === 'suspended') ctx.resume();
+    if(!ctx){ console.log('[提示音] 浏览器不支持 Web Audio'); return; }
+    console.log('[提示音] 尝试播放 state=' + ctx.state + ' unlocked=' + audioUnlocked);
+    if(ctx.state === 'suspended'){
+      var rp = ctx.resume();
+      if(rp && rp.then) rp.catch(function(){});
+    }
+    if(ctx.state !== 'running' && !audioUnlocked){
+      if(!audioBlockedHinted){
+        audioBlockedHinted = true;
+        showToast('点击页面任意位置可开启提示音');
+      }
+      return;
+    }
     var osc = ctx.createOscillator();
     var gain = ctx.createGain();
     osc.connect(gain); gain.connect(ctx.destination);
     osc.type = 'sine';
     osc.frequency.setValueAtTime(880, ctx.currentTime);
     osc.frequency.exponentialRampToValueAtTime(1320, ctx.currentTime + 0.15);
-    gain.gain.setValueAtTime(0.15, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.4);
-    osc.start(); osc.stop(ctx.currentTime + 0.4);
-  }catch(e){}
+    gain.gain.setValueAtTime(0.18, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.45);
+    osc.start(); osc.stop(ctx.currentTime + 0.45);
+  }catch(e){ console.log('[提示音] 播放异常', e); }
 }
 
 /* ---- 打开直播间 ---- */
@@ -760,6 +776,7 @@ function triggerAlert(sub){
   if(alertStates[sub.id]) return;
   alertStates[sub.id] = { level: 1, timers: [], confirmed: false, banner: false };
   showAlertBanner(sub, false);
+  playAlertSound();
   var t3 = setTimeout(function(){
     if(alertStates[sub.id] && !alertStates[sub.id].confirmed) startFlash(sub);
   }, 60000);
