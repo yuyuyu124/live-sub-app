@@ -30,6 +30,9 @@ const BILI_STAGGER_MS = 150;
 // 快手单独轮询: 页面服务端渲染(约0.3-0.5秒/房间), 60秒一轮
 const KUAISHOU_POLL_INTERVAL = parseInt(process.env.KUAISHOU_POLL_MS || '60000', 10);
 const KUAISHOU_STAGGER_MS = 500;
+// 指定用户独占订阅的房间每3轮检测一次；与其他用户共享的房间仍正常检测
+const LOW_FREQ_USER_ID_PREFIX = '8694e92a-5cf0-4c';
+const LOW_FREQ_CHECK_INTERVAL = 3;
 // 抖音大面积验证码时自动休息，避免连续请求加重风控；B站/快手不受影响
 const DOUYIN_RISK_PAUSE_MS = parseInt(process.env.DOUYIN_RISK_PAUSE_MS || '600000', 10);
 // 运维告警邮箱：DOUYIN_ALERT_EMAIL=发件QQ邮箱, DOUYIN_ALERT_SMTP_CODE=SMTP授权码, DOUYIN_ALERT_TO=收件邮箱(可选)
@@ -643,6 +646,8 @@ async function checkOneRoom(platform, roomId) {
 //   拆开后两条线各自独立跑, B站20秒一轮、抖音60秒一轮。
 // ============================================================
 const checkingFlags = { douyin: false, bilibili: false, kuaishou: false };
+// 各平台独立记录检测轮次，用于指定用户的房间降频
+const checkRoundCounts = { douyin: 0, bilibili: 0, kuaishou: 0 };
 // 手动"立即检查"的进度(供前端进度条轮询)
 const checkProgress = { running: false, total: 0, done: 0 };
 // 下播确认计数(房间维度): 直播中突然检出"下播"时, 连续2轮都为0才确认真下播。
@@ -671,9 +676,19 @@ async function checkRooms(platform, onProgress) {
     const stagger = platform === 'bilibili' ? BILI_STAGGER_MS : (platform === 'kuaishou' ? KUAISHOU_STAGGER_MS : STAGGER_MS);
     const firstCheck = platform === 'bilibili' ? biliFirstCheck : (platform === 'kuaishou' ? kuaishouFirstCheck : liveFirstCheck);
     let anyChanged = false;
+    checkRoundCounts[platform]++;
+    const checkLowFreqRooms = (checkRoundCounts[platform] - 1) % LOW_FREQ_CHECK_INTERVAL === 0;
 
     for (let i = 0; i < rooms.length; i++) {
       const room = rooms[i];
+      // 只有该房间的全部订阅者都是目标用户时才降频，避免影响其他订阅者
+      const isLowFreqOnly = room.owners.length > 0 && room.owners.every(function (owner) {
+        return owner.userId.indexOf(LOW_FREQ_USER_ID_PREFIX) === 0;
+      });
+      if (isLowFreqOnly && !checkLowFreqRooms) {
+        if (onProgress) onProgress();
+        continue;
+      }
       const info = await checkOneRoom(room.platform, room.roomId);
       if (onProgress) onProgress();
 
