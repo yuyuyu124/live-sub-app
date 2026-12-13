@@ -2,6 +2,7 @@
 users_data.json
 cards_data.json
 live_subs.json
+offline_confirm.json
 
 # 依赖
 node_modules/

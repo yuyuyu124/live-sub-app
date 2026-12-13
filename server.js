@@ -659,7 +659,19 @@ const checkRoundCounts = { douyin: 0, bilibili: 0, kuaishou: 0 };
 const checkProgress = { running: false, total: 0, done: 0 };
 // 下播确认计数(房间维度): 直播中突然检出"下播"时, 连续2轮都为0才确认真下播。
 // 防止抖音风控页/残缺页被误解析成 status:0, 导致状态来回翻转、开播通知重复推送。
-const offlineConfirm = {};
+// 持久化到文件: 服务重启后计数不清零, 否则频繁重启时永远凑不够2轮、下播漏检卡死。
+const OFFLINE_CONFIRM_FILE = path.join(__dirname, 'offline_confirm.json');
+function loadOfflineConfirm() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(OFFLINE_CONFIRM_FILE, 'utf8'));
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw;
+  } catch (e) {}
+  return {};
+}
+function saveOfflineConfirm() {
+  try { fs.writeFileSync(OFFLINE_CONFIRM_FILE, JSON.stringify(offlineConfirm), 'utf8'); } catch (e) {}
+}
+let offlineConfirm = loadOfflineConfirm();
 // 抖音启动首轮已成功检测的房间；因风控提前结束时，未检测房间仍保留首轮保护
 const douyinReadyRooms = new Set();
 
@@ -727,15 +739,18 @@ async function checkRooms(platform, onProgress) {
       if (platform === 'douyin' && firstCheck) douyinReadyRooms.add(roomKey);
       let liveStatus = info.liveStatus;
       if (info.liveStatus === 1) {
-        offlineConfirm[roomKey] = 0;
+        // 确认在播: 清掉下播确认计数(若有)并落盘
+        if (offlineConfirm[roomKey]) { delete offlineConfirm[roomKey]; saveOfflineConfirm(); }
       } else if (room.owners.some(function (o) { return (o.sub.liveStatus || 0) === 1; })) {
         offlineConfirm[roomKey] = (offlineConfirm[roomKey] || 0) + 1;
         if (offlineConfirm[roomKey] < 2) {
           liveStatus = 1;
-          console.log('[直播检测] 房间 ' + roomKey + ' 首轮检出下播,维持开播待下轮确认');
+          console.log('[直播检测] 房间 ' + roomKey + ' 首轮检出下播,维持开播待下轮确认(累计' + offlineConfirm[roomKey] + ')');
         } else {
           console.log('[直播检测] 房间 ' + roomKey + ' 连续2轮检出下播,确认下播');
+          delete offlineConfirm[roomKey];  // 确认下播后清零, 下次开播→下播重新计数
         }
+        saveOfflineConfirm();
       }
 
       // 当前开播场次标识(在播且有开播时间时有效),用于识别"下播漏检后又开播"的新场次
