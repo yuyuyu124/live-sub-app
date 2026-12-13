@@ -406,7 +406,7 @@ function parseDouyinRoom(html) {
     pos = scriptEnd + 9;
   }
 
-  // 找 roomStore 下有实际数据的(含 nickname 或 web_rid)
+  // 找 roomStore 下同时有 liveStatus 和房间信息的片段
   var rsStart = 0;
   while (true) {
     var rsIdx = paceFull.indexOf('roomStore', rsStart);
@@ -418,13 +418,12 @@ function parseDouyinRoom(html) {
     var ridMatch = seg.match(/"web_rid"\s*:\s*"(\d+)"/);
     var avatarMatch = seg.match(/"avatar_thumb"\s*:\s*\{[^}]*?"url_list"\s*:\s*\["([^"]+)"/);
     var titleMatch = seg.match(/"title"\s*:\s*"([^"]{0,100})"/);
-    if ((lsMatch || nickMatch) && (nickMatch || ridMatch)) {
-      // 在整个 paceFull 中搜索 flv_pull_url(不限 8000 字符范围)
-      var streamUrlMatch = paceFull.indexOf('flv_pull_url') >= 0;
-      var isLive = lsMatch && (lsMatch[1] === 'live' || lsMatch[1] === 'streaming');
-      var hasStream = !!streamUrlMatch;
+    if (lsMatch && (nickMatch || ridMatch)) {
+      // 只认当前 roomStore 的 liveStatus。登录后页面可能带推荐直播间的拉流地址，
+      // 不能再搜索整页 flv_pull_url，否则会把未开播的当前房间误判成开播。
+      var isLive = lsMatch[1] === 'live' || lsMatch[1] === 'streaming';
       return {
-        status: (isLive || hasStream) ? 2 : 0,
+        status: isLive ? 2 : 0,
         title: titleMatch ? titleMatch[1] : '',
         nickname: nickMatch ? nickMatch[1] : '',
         avatar: avatarMatch ? avatarMatch[1].replace(/\\u002F/g, '/') : '',
