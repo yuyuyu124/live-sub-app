@@ -202,6 +202,7 @@ async function douyinGetAPI(roomId) {
       ));
       return {
         status: (isLive || hasStream) ? 2 : 0,
+        liveStartTime: room.live_start_time || room.start_time || room.create_time || '',
         title: room.title || '',
         nickname: (data.data.user && data.data.user.nickname) || room.nickname || '',
         avatar: (data.data.user && data.data.user.avatar_thumb && data.data.user.avatar_thumb.url_list && data.data.user.avatar_thumb.url_list[0]) || '',
@@ -282,6 +283,27 @@ function parseKuaishouRoom(html) {
   if (m) title = m[1];
   if (!title) { m = html.match(/<meta name="description" content="([^"]*)"/); if (m) title = m[1]; }
   return { status: status, title: title, nickname: nickname, avatar: '', cover: cover };
+}
+
+// 提取抖音开播时间(作为直播场次标识)。开播时间每次开播会变,用于识别"下播漏检后又开播"的新场次
+// 注意: 页面数据里引号可能是普通形式 " 或转义形式 \"(__pace_f 的 RSC 数据), 两种都要兼容
+function extractDouyinLiveStartTime(html) {
+  if (!html) return '';
+  var m = html.match(/\\?"live_start_time\\?"\s*:\s*\\?"?(\d{9,})/)
+       || html.match(/\\?"liveStartTime\\?"\s*:\s*\\?"?(\d{9,})/)
+       || html.match(/\\?"start_time\\?"\s*:\s*\\?"?(\d{9,})/)
+       || html.match(/\\?"startTime\\?"\s*:\s*\\?"?(\d{9,})/);
+  return m ? m[1] : '';
+}
+
+// 提取快手开播时间(作为直播场次标识)
+function extractKuaishouLiveStartTime(html) {
+  if (!html) return '';
+  var m = html.match(/\\?"startTime\\?"\s*:\s*\\?"?(\d{9,})/)
+       || html.match(/\\?"start_time\\?"\s*:\s*\\?"?(\d{9,})/)
+       || html.match(/\\?"liveStartTime\\?"\s*:\s*\\?"?(\d{9,})/)
+       || html.match(/\\?"beginTime\\?"\s*:\s*\\?"?(\d{9,})/);
+  return m ? m[1] : '';
 }
 
 async function resolveKuaishouRoomId(shortUrl) {
@@ -530,6 +552,7 @@ async function checkOneRoom(platform, roomId) {
       if (resp && resp.code === 0 && resp.data) {
         const result = {
           liveStatus: resp.data.live_status === 1 ? 1 : 0,
+          liveStartTime: resp.data.live_status === 1 ? (resp.data.live_time || '') : '',
           title: resp.data.title || '',
           cover: resp.data.user_cover || '',
           avatar: resp.data.user_cover || '',
@@ -566,6 +589,7 @@ async function checkOneRoom(platform, roomId) {
         recordDouyinRisk(isRiskPage);
         if (pageResp.body && bodyLen > 1000 && !isRiskPage) {
           room = parseDouyinRoom(pageResp.body);
+          if (room) room.liveStartTime = extractDouyinLiveStartTime(pageResp.body);
           console.log('[抖音检测] 解析结果=' + (room ? JSON.stringify({status: room.status, hasTitle: !!room.title}) : 'null'));
         }
       }
@@ -578,6 +602,7 @@ async function checkOneRoom(platform, roomId) {
       }
       return {
         liveStatus: room.status === 2 ? 1 : 0,
+        liveStartTime: room.status === 2 ? (room.liveStartTime || '') : '',
         title: room.title || '',
         avatar: room.avatar || '',
         cover: '', uname: room.nickname || ''
@@ -591,9 +616,11 @@ async function checkOneRoom(platform, roomId) {
       console.log('[快手检测] roomId=' + roomId + ' body=' + bodyLen + ' risk=' + isRisk);
       if (page.body && bodyLen > 1000 && !isRisk) {
         const r = parseKuaishouRoom(page.body);
+        if (r) r.liveStartTime = extractKuaishouLiveStartTime(page.body);
         if (r && r.status !== null && r.status !== undefined) {
           return {
             liveStatus: r.status === 2 ? 1 : 0,
+            liveStartTime: r.status === 2 ? (r.liveStartTime || '') : '',
             title: r.title || '',
             avatar: r.avatar || '',
             cover: r.cover || '', uname: r.nickname || ''
@@ -689,39 +716,50 @@ async function checkRooms(platform, onProgress) {
         }
       }
 
+      // 当前开播场次标识(在播且有开播时间时有效),用于识别"下播漏检后又开播"的新场次
+      const currentSession = liveStatus === 1 ? (info.liveStartTime || '') : '';
+
       // 遍历订阅该 room 的所有用户
       for (const owner of room.owners) {
         const userId = owner.userId;
         const sub = owner.sub;
         const prevStatus = sub.liveStatus || 0;
+        const prevSession = sub.lastLiveSession || '';
         const changed = prevStatus !== liveStatus;
         if (changed || roomFirstCheck) anyChanged = true;
 
-        // 单次直播期间只推一次:用 liveNotified 标记位
-        // - prevStatus=0 + liveStatus=1 且未通知过 → 触发提醒,并置 liveNotified=true
+        // 新场次: 在播 + 有开播时间 + 之前记录过 + 开播时间变了
+        // 说明上次下播被风控漏检、状态卡在"在播+已通知",这是新的一场直播,应重新推送
+        const isNewSession = liveStatus === 1 && currentSession && prevSession && prevSession !== currentSession;
+        if (isNewSession) anyChanged = true;
+
+        // 单次直播只推一次:用 liveNotified 标记位 + 开播时间场次标识
+        // - 状态跳变 0→1 且未通知 → 推送
+        // - 场次变化(开播时间变了) → 重置通知标记并推送(解决下播漏检卡死)
         // - 启动时已在直播(firstCheck + liveStatus=1) → 不推,但置 liveNotified=true
-        //   避免下一次轮询仍把它当"未通知过"误推
         // - 下播 1→0 → 清 liveNotified=false,下次开播才能再推
-        // - 持续 1→1 且已通知 → 跳过
         const startLiveAndAlreadyNotified = roomFirstCheck && liveStatus === 1;
-        const shouldAlert = changed
-          && liveStatus === 1
-          && prevStatus === 0
-          && !sub.liveNotified
-          && !startLiveAndAlreadyNotified;
 
         // 计算新的 liveNotified 值(随状态一起写入)
         let newNotified = !!sub.liveNotified;
+        if (isNewSession) newNotified = false;  // 新场次重置通知标记,允许重新推送
+
+        const shouldAlert = liveStatus === 1
+          && !newNotified
+          && !startLiveAndAlreadyNotified
+          && (isNewSession || (changed && prevStatus === 0));
+
         if (liveStatus === 1 && (shouldAlert || startLiveAndAlreadyNotified)) {
           newNotified = true;
         } else if (liveStatus === 0) {
           newNotified = false;
         }
 
-        // 更新该用户该 sub 的状态(含 liveNotified)
+        // 更新该用户该 sub 的状态(含 liveNotified + 开播场次标识)
         store.updateSub(userId, sub.id, {
           liveStatus: liveStatus,
           liveNotified: newNotified,
+          lastLiveSession: (liveStatus === 1 && currentSession) ? currentSession : prevSession,
           title: info.title || sub.title || '',
           uname: info.uname || sub.uname || '',
           avatar: info.avatar || sub.avatar || '',
@@ -766,7 +804,7 @@ async function checkRooms(platform, onProgress) {
             }
           }
         }
-        if (changed || firstCheck) {
+        if (changed || firstCheck || isNewSession) {
           broadcastToUser(userId, 'live-status-update', {
             id: sub.id, liveStatus: liveStatus, title: info.title || '',
             uname: info.uname || '', cover: info.cover || '', avatar: info.avatar || ''
