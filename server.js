@@ -50,6 +50,9 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 // 抖音反风控:经 Cloudflare Worker 反代,请求从 CF 边缘节点发出
 // 留空则直连抖音(服务器 IP 未被风控时可用)
 const DOUYIN_PROXY = process.env.DOUYIN_PROXY || '';
+// 可选：浏览器登录后的完整抖音 Cookie，只从服务器环境变量读取，不写入代码或数据文件
+const DOUYIN_COOKIE = (process.env.DOUYIN_COOKIE || '').trim();
+if (DOUYIN_COOKIE) console.log('[抖音] 已启用登录 Cookie，检测请求将携带登录态');
 function douyinUrl(pathAndQuery) {
   if (DOUYIN_PROXY) return DOUYIN_PROXY.replace(/\/$/, '') + pathAndQuery;
   return 'https://live.douyin.com' + pathAndQuery;
@@ -164,10 +167,16 @@ async function getRealTtwid() {
   };
 }
 
+// 优先使用配置的登录 Cookie；未配置时保留原来的匿名 Cookie 逻辑
+async function getDouyinCookie() {
+  if (DOUYIN_COOKIE) return DOUYIN_COOKIE;
+  var cookieData = await getRealTtwid();
+  return 'msToken=' + cookieData.msToken + '; ttwid=' + cookieData.ttwid + '; IsDouyinOpen=false';
+}
+
 async function douyinGetAPI(roomId) {
   if (process.env.SKIP_DOUYIN_API === '1') return null;
-  var cookieData = await getRealTtwid();
-  var cookie = 'msToken=' + cookieData.msToken + '; ttwid=' + cookieData.ttwid + '; IsDouyinOpen=false';
+  var cookie = await getDouyinCookie();
   var apiPath = '/webcast/room/web/enter/?aid=6383&app_name=douyin_web&device_platform=web&enter_from=web_live&web_rid=' + roomId;
   var apiUrl = douyinUrl(apiPath);
   var headers = {
@@ -234,9 +243,8 @@ async function douyinGet(urlStr) {
   var targetUrl;
   try { targetUrl = new URL(urlStr); } catch (e) { targetUrl = new URL('https://live.douyin.com' + urlStr); }
   var requestUrl = douyinUrl(targetUrl.pathname + targetUrl.search);
-  // 使用真实 ttwid cookie(从抖音首页获取),不要用随机生成的 verify_ cookie(会触发风控)
-  var cookieData = await getRealTtwid();
-  var cookie = 'msToken=' + cookieData.msToken + '; ttwid=' + cookieData.ttwid + '; IsDouyinOpen=false';
+  // 优先使用登录 Cookie，未配置时再获取真实 ttwid 匿名 Cookie
+  var cookie = await getDouyinCookie();
   const headers = {
     'User-Agent': UA, 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     'Accept-Language': 'zh-CN,zh;q=0.9', 'Cache-Control': 'no-cache', 'Pragma': 'no-cache',
