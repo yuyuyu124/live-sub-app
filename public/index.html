@@ -664,12 +664,12 @@ function saveSettings(){
 }
 document.getElementById('soundSwitch').addEventListener('change', function(){
   soundOn = this.checked; saveSettings();
-  if(soundOn) playAlertSound();
+  if(soundOn) playAlertSound(); else hideAudioUnlockHint();
 });
 /* ---- 提示音（Web Audio 现算 880→1320Hz）---- */
 var audioCtx = null;
 var audioUnlocked = false;
-var audioBlockedHinted = false;
+var audioUnlockHintEl = null;
 function ensureAudioContext(){
   if(audioCtx) return audioCtx;
   var AC = window.AudioContext || window.webkitAudioContext;
@@ -677,18 +677,37 @@ function ensureAudioContext(){
   audioCtx = new AC();
   return audioCtx;
 }
+// 常驻小提示: 仅当声音开关打开且还没点击解锁时显示
+function showAudioUnlockHint(){
+  if(!soundOn || audioUnlocked) return;
+  if(audioUnlockHintEl) return;
+  try{
+    var el = document.createElement('div');
+    el.textContent = '🔊 点击页面任意位置,开启开播提示音';
+    el.style.cssText = 'position:fixed;left:50%;bottom:16px;transform:translateX(-50%);background:#333;color:#fff;padding:8px 14px;border-radius:20px;font-size:13px;z-index:9999;box-shadow:0 2px 8px rgba(0,0,0,.3);pointer-events:none;';
+    document.body.appendChild(el);
+    audioUnlockHintEl = el;
+  }catch(e){}
+}
+function hideAudioUnlockHint(){
+  if(audioUnlockHintEl){ try{ audioUnlockHintEl.remove(); }catch(e){} audioUnlockHintEl = null; }
+}
 function unlockAudioByGesture(){
   if(audioUnlocked) return;
   try{
     var ctx = ensureAudioContext();
     if(ctx && ctx.state === 'suspended'){
       var p = ctx.resume();
-      if(p && p.then) p.then(function(){ audioUnlocked = true; }).catch(function(){});
+      if(p && p.then){
+        p.then(function(){ audioUnlocked = true; hideAudioUnlockHint(); })
+         .catch(function(){ audioUnlocked = true; hideAudioUnlockHint(); });
+      }
     }else{
-      audioUnlocked = true;
+      audioUnlocked = true; hideAudioUnlockHint();
     }
   }catch(e){}
 }
+// 监听挂在 document 上, 覆盖整个网页的点击/按键/触摸
 ['pointerdown', 'keydown', 'touchstart', 'click'].forEach(function(type){
   document.addEventListener(type, unlockAudioByGesture, { once: true });
 });
@@ -696,19 +715,9 @@ function playAlertSound(){
   if(!soundOn) return;
   try{
     var ctx = ensureAudioContext();
-    if(!ctx){ console.log('[提示音] 浏览器不支持 Web Audio'); return; }
-    console.log('[提示音] 尝试播放 state=' + ctx.state + ' unlocked=' + audioUnlocked);
-    if(ctx.state === 'suspended'){
-      var rp = ctx.resume();
-      if(rp && rp.then) rp.catch(function(){});
-    }
-    if(ctx.state !== 'running' && !audioUnlocked){
-      if(!audioBlockedHinted){
-        audioBlockedHinted = true;
-        showToast('点击页面任意位置可开启提示音');
-      }
-      return;
-    }
+    if(!ctx) return;
+    if(ctx.state === 'suspended'){ var rp = ctx.resume(); if(rp && rp.then) rp.catch(function(){}); }
+    if(ctx.state !== 'running' && !audioUnlocked){ showAudioUnlockHint(); return; }
     var osc = ctx.createOscillator();
     var gain = ctx.createGain();
     osc.connect(gain); gain.connect(ctx.destination);
@@ -718,7 +727,19 @@ function playAlertSound(){
     gain.gain.setValueAtTime(0.18, ctx.currentTime);
     gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.45);
     osc.start(); osc.stop(ctx.currentTime + 0.45);
-  }catch(e){ console.log('[提示音] 播放异常', e); }
+  }catch(e){}
+}
+// 开播后反复播放提示音, 直到用户确认或下播清除
+function startSoundLoop(id){
+  var st = alertStates[id];
+  if(!st || st.soundTimer) return;   // 已有循环则不重复创建
+  st.soundTimer = setInterval(function(){
+    var cur = alertStates[id];
+    if(!cur || cur.confirmed){ clearInterval(st.soundTimer); if(cur) cur.soundTimer = null; return; }
+    playAlertSound();
+  }, 3000);
+  st.timers.push(st.soundTimer);
+  playAlertSound();
 }
 
 /* ---- 打开直播间 ---- */
@@ -761,22 +782,16 @@ function showAlertBanner(sub, persist){
 function startFlash(sub){
   var st = alertStates[sub.id];
   if(st && (st.level >= 3 || st.confirmed)) return;
-  if(!st) alertStates[sub.id] = { level: 2, timers: [], confirmed: false, banner: true };
+  if(!st) alertStates[sub.id] = { level: 2, timers: [], confirmed: false, banner: true, soundTimer: null };
   alertStates[sub.id].level = 3;
-  var st2 = alertStates[sub.id];
-  var soundTimer = setInterval(function(){
-    if(alertStates[sub.id] && alertStates[sub.id].confirmed){ clearInterval(soundTimer); return; }
-    playAlertSound();
-  }, 3000);
-  st2.timers.push(soundTimer);
-  playAlertSound();
+  if(!alertStates[sub.id].soundTimer) startSoundLoop(sub.id);  // 兜底: 还没循环则启动
   showAlertBanner(sub, true);
 }
 function triggerAlert(sub){
   if(alertStates[sub.id]) return;
-  alertStates[sub.id] = { level: 1, timers: [], confirmed: false, banner: false };
+  alertStates[sub.id] = { level: 1, timers: [], confirmed: false, banner: false, soundTimer: null };
   showAlertBanner(sub, false);
-  playAlertSound();
+  startSoundLoop(sub.id);   // 开播即反复播放提示音
   var t3 = setTimeout(function(){
     if(alertStates[sub.id] && !alertStates[sub.id].confirmed) startFlash(sub);
   }, 60000);
@@ -1351,6 +1366,7 @@ function activateFromTrial(){
 
 function loadAfterAuth(){
   loadSettings();
+  showAudioUnlockHint();   // 打开页面即提示: 声音开着但还没点击解锁
   loadLocal();
   syncSubs();
   loadPushStatus();
