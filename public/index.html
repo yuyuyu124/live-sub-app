@@ -664,23 +664,44 @@ function saveSettings(){
 }
 document.getElementById('soundSwitch').addEventListener('change', function(){
   soundOn = this.checked; saveSettings();
+  if(soundOn) playAlertSound();
 });
 /* ---- 提示音（Web Audio 现算 880→1320Hz）---- */
 var audioCtx = null;
+var audioUnlocked = false;
+function ensureAudioContext(){
+  if(audioCtx) return audioCtx;
+  var AC = window.AudioContext || window.webkitAudioContext;
+  if(!AC) return null;
+  audioCtx = new AC();
+  return audioCtx;
+}
+function unlockAudioByGesture(){
+  if(audioUnlocked) return;
+  try{
+    var ctx = ensureAudioContext();
+    if(ctx && ctx.state === 'suspended') ctx.resume();
+    audioUnlocked = true;
+  }catch(e){}
+}
+['pointerdown', 'keydown', 'touchstart'].forEach(function(type){
+  document.addEventListener(type, unlockAudioByGesture, { once: true });
+});
 function playAlertSound(){
   if(!soundOn) return;
   try{
-    if(!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-    if(audioCtx.state === 'suspended') audioCtx.resume();
-    var osc = audioCtx.createOscillator();
-    var gain = audioCtx.createGain();
-    osc.connect(gain); gain.connect(audioCtx.destination);
+    var ctx = ensureAudioContext();
+    if(!ctx) return;
+    if(ctx.state === 'suspended') ctx.resume();
+    var osc = ctx.createOscillator();
+    var gain = ctx.createGain();
+    osc.connect(gain); gain.connect(ctx.destination);
     osc.type = 'sine';
-    osc.frequency.setValueAtTime(880, audioCtx.currentTime);
-    osc.frequency.exponentialRampToValueAtTime(1320, audioCtx.currentTime + 0.15);
-    gain.gain.setValueAtTime(0.15, audioCtx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.4);
-    osc.start(); osc.stop(audioCtx.currentTime + 0.4);
+    osc.frequency.setValueAtTime(880, ctx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(1320, ctx.currentTime + 0.15);
+    gain.gain.setValueAtTime(0.15, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.4);
+    osc.start(); osc.stop(ctx.currentTime + 0.4);
   }catch(e){}
 }
 
