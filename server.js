@@ -35,6 +35,11 @@ const LOW_FREQ_USER_ID_PREFIX = '8694e92a-5cf0-4c';
 const LOW_FREQ_CHECK_INTERVAL = 3;
 // 抖音大面积验证码时自动休息，避免连续请求加重风控；B站/快手不受影响
 const DOUYIN_RISK_PAUSE_MS = parseInt(process.env.DOUYIN_RISK_PAUSE_MS || '600000', 10);
+// 遇到验证码时做一次"软重试": 等几秒再请求一次。多数验证码页只是瞬时限流，
+// 换一次请求就能拿到正常页面。这里只重发请求，不尝试自动通过滑块验证。
+// 设为 0 可关闭软重试。
+const DOUYIN_RISK_RETRY = parseInt(process.env.DOUYIN_RISK_RETRY || '1', 10);
+const DOUYIN_RISK_RETRY_DELAY_MS = parseInt(process.env.DOUYIN_RISK_RETRY_DELAY_MS || '3000', 10);
 // 运维告警邮箱：DOUYIN_ALERT_EMAIL=发件QQ邮箱, DOUYIN_ALERT_SMTP_CODE=SMTP授权码, DOUYIN_ALERT_TO=收件邮箱(可选)
 const DOUYIN_ALERT_EMAIL = process.env.DOUYIN_ALERT_EMAIL || '';
 const DOUYIN_ALERT_SMTP_CODE = process.env.DOUYIN_ALERT_SMTP_CODE || '';
@@ -127,8 +132,8 @@ async function liveReq(urlStr, options) {
 // 抖音 API 方式检测(绕过网页风控)
 // 缓存真实 ttwid（2小时过期）
 var douyinTtwidCache = { value: null, expireAt: 0 };
-async function getRealTtwid() {
-  if (douyinTtwidCache.value && Date.now() < douyinTtwidCache.expireAt) {
+async function getRealTtwid(forceRefresh) {
+  if (!forceRefresh && douyinTtwidCache.value && Date.now() < douyinTtwidCache.expireAt) {
     return douyinTtwidCache.value;
   }
   try {
@@ -168,9 +173,9 @@ async function getRealTtwid() {
 }
 
 // 优先使用配置的登录 Cookie；未配置时保留原来的匿名 Cookie 逻辑
-async function getDouyinCookie() {
+async function getDouyinCookie(forceRefresh) {
   if (DOUYIN_COOKIE) return DOUYIN_COOKIE;
-  var cookieData = await getRealTtwid();
+  var cookieData = await getRealTtwid(forceRefresh);
   return 'msToken=' + cookieData.msToken + '; ttwid=' + cookieData.ttwid + '; IsDouyinOpen=false';
 }
 
@@ -238,13 +243,15 @@ function genDouyinCookie() {
   return 'msToken=' + msToken + '; ttwid=' + ttwid + '; IsDouyinOpen=false; s_v_web_id=verify_' + randStr.substring(0, 20);
 }
 
-async function douyinGet(urlStr) {
+async function douyinGet(urlStr, opts) {
+  opts = opts || {};
   // 把原始抖音 URL 转成请求 URL(直连或经 Worker 反代)
   var targetUrl;
   try { targetUrl = new URL(urlStr); } catch (e) { targetUrl = new URL('https://live.douyin.com' + urlStr); }
   var requestUrl = douyinUrl(targetUrl.pathname + targetUrl.search);
   // 优先使用登录 Cookie，未配置时再获取真实 ttwid 匿名 Cookie
-  var cookie = await getDouyinCookie();
+  // opts.freshCookie=true 时强制换一个新的匿名会话(用于验证码软重试)
+  var cookie = await getDouyinCookie(!!opts.freshCookie);
   const headers = {
     'User-Agent': UA, 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     'Accept-Language': 'zh-CN,zh;q=0.9', 'Cache-Control': 'no-cache', 'Pragma': 'no-cache',
@@ -553,6 +560,22 @@ function sendDouyinRiskAlert(stats, pauseMs) {
 }
 
 // ============================================================
+// 判断抖音返回的是不是验证码/风控页
+// 精准判断: 只认真正的验证码特征。
+// 注意: 不能用宽泛的 'verify' 关键词——正常页面 cookie 里有 s_v_web_id=verify_xxx,
+// JS 变量里也常出现 verify, 会把正常页面误判成风控页, 导致 parseDouyinRoom 不执行。
+// ============================================================
+function isDouyinRiskPage(body) {
+  const bodyLen = body ? body.length : 0;
+  if (bodyLen < 50000) return true;   // 正常页面都是几十万到上百万字符, 风控页只有几 KB
+  if (!body) return true;
+  return body.indexOf('verify.bytedance.com') >= 0     // 字节跳动验证码域名
+    || body.indexOf('captcha.bdurl') >= 0              // captcha 脚本
+    || body.indexOf('滑动验证') >= 0
+    || body.indexOf('人机验证') >= 0;
+}
+
+// ============================================================
 // 检查单个 room 的状态(返回 { status, title, uname, avatar, cover })
 // ============================================================
 async function checkOneRoom(platform, roomId) {
@@ -583,21 +606,24 @@ async function checkOneRoom(platform, roomId) {
         console.log('[抖音检测] API成功 roomId=' + roomId + ' status=' + room.status);
       } else {
         // API 失败,回退到网页方式
-        const pageResp = await douyinGet('https://live.douyin.com/' + roomId);
-        const bodyLen = pageResp.body ? pageResp.body.length : 0;
-        // 精准风控判断: 只认真正的验证码特征。
-        // 注意: 不能用宽泛的 'verify' 关键词——正常页面 cookie 里有 s_v_web_id=verify_xxx,
-        // JS 变量里也常出现 verify, 会把正常页面误判成风控页, 导致 parseDouyinRoom 不执行。
-        const isRiskPage = bodyLen < 50000  // 正常页面都是几十万到上百万字符, 风控页只有几 KB
-          || (pageResp.body && (
-            pageResp.body.indexOf('verify.bytedance.com') >= 0     // 字节跳动验证码域名
-            || pageResp.body.indexOf('captcha.bdurl') >= 0         // captcha 脚本
-            || pageResp.body.indexOf('滑动验证') >= 0
-            || pageResp.body.indexOf('人机验证') >= 0
-          ));
-        console.log('[抖音检测] 网页回退 roomId=' + roomId + ' body=' + bodyLen + ' risk=' + isRiskPage);
-        recordDouyinRisk(isRiskPage);
-        if (pageResp.body && bodyLen > 1000 && !isRiskPage) {
+        let pageResp = await douyinGet('https://live.douyin.com/' + roomId);
+        let bodyLen = pageResp.body ? pageResp.body.length : 0;
+        let riskPage = isDouyinRiskPage(pageResp.body);
+        let retried = false;
+        // 命中验证码时软重试: 等几秒再请求一次。多数是瞬时限流, 重发就能拿到正常页。
+        // 只重发请求, 不尝试自动通过滑块验证(那会加重风控且可能牵连账号)。
+        for (let attempt = 0; riskPage && attempt < DOUYIN_RISK_RETRY; attempt++) {
+          const waitMs = DOUYIN_RISK_RETRY_DELAY_MS + Math.floor(Math.random() * DOUYIN_RISK_RETRY_DELAY_MS);
+          await new Promise(function (r) { setTimeout(r, waitMs); });
+          retried = true;
+          pageResp = await douyinGet('https://live.douyin.com/' + roomId, { freshCookie: true });
+          bodyLen = pageResp.body ? pageResp.body.length : 0;
+          riskPage = isDouyinRiskPage(pageResp.body);
+          console.log('[抖音检测] 软重试 roomId=' + roomId + ' 第' + (attempt + 1) + '次 body=' + bodyLen + ' risk=' + riskPage);
+        }
+        console.log('[抖音检测] 网页回退 roomId=' + roomId + ' body=' + bodyLen + ' risk=' + riskPage + (retried ? ' (已软重试)' : ''));
+        recordDouyinRisk(riskPage);
+        if (pageResp.body && bodyLen > 1000 && !riskPage) {
           room = parseDouyinRoom(pageResp.body);
           if (room) room.liveStartTime = extractDouyinLiveStartTime(pageResp.body);
           console.log('[抖音检测] 解析结果=' + (room ? JSON.stringify({status: room.status, hasTitle: !!room.title}) : 'null'));
